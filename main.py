@@ -32,15 +32,24 @@ client = OpenAI(
     max_retries=0,
 )
 
-ANSWER_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "answer": {"type": "string"},
-        "analysis": {"type": "string"},
-    },
-    "required": ["answer", "analysis"],
-    "additionalProperties": False,
-}
+def build_answer_schema(original_type):
+    """按题型约束 answer 格式，让模型直接输出规范答案。"""
+    answer = {"type": "string"}
+    if original_type == "single":
+        answer["pattern"] = "^[A-Za-z]$"
+    elif original_type == "multiple":
+        answer["pattern"] = "^([A-Za-z])(#[A-Za-z])*$"
+    elif original_type == "judgement":
+        answer["enum"] = ["对", "错"]
+    return {
+        "type": "object",
+        "properties": {
+            "answer": answer,
+            "analysis": {"type": "string"},
+        },
+        "required": ["answer", "analysis"],
+        "additionalProperties": False,
+    }
 
 
 def log_info(msg):
@@ -124,14 +133,23 @@ def get_chatgpt_answer(title, options, original_type):
     # 转换题型为中文
     question_type = TYPE_MAPPING.get(original_type, original_type)
 
-    # 根据题型生成特定指令
+    # 根据题型生成特定指令 + answer 格式硬约束
+    answer_rule = "answer 只能填写选项字母（单选如 B；多选如 A#C#D，用 # 分隔），禁止输出括号、公式、答案文本或任何解释。"
     special_instruction = ""
     if original_type == "multiple":
         special_instruction = "这是一道【多选题】，请务必仔细分析所有选项，选出所有正确的答案，并严格用 '#' 号分隔（例如：A#C#D）。不要漏选！"
     elif original_type == "completion":
-        special_instruction = "这是一道【填空题】，请直接输出最准确的填空内容，不要输出选项字母。"
+        special_instruction = "这是一道【填空题】。"
+        answer_rule = "answer 只填写填空内容本身，不要输出选项字母、括号或解释。"
     elif original_type == "judgement":
-        special_instruction = "这是一道【判断题】，answer 只能填写‘对’或‘错’，不要输出选项字母。"
+        special_instruction = "这是一道【判断题】。"
+        answer_rule = "answer 只能填写‘对’或‘错’，不要输出选项字母或任何解释。"
+
+    # 提取题目/选项中的图片链接，让模型直接看图而非读 URL 字符串
+    image_urls = re.findall(
+        r'https?://[^\s"\'<>]+?\.(?:png|jpe?g|webp|gif)(?:\?[^\s"\'<>]*)?',
+        title + "\n" + options, re.I)
+    image_instruction = "题目或选项中的图片请直接读取图片内容作答。\n" if image_urls else ""
 
     # 简单的 Prompt，不做过多修饰，保持核心逻辑
     prompt = f"""
@@ -141,9 +159,11 @@ def get_chatgpt_answer(title, options, original_type):
 选项: {options}
 题目类型: {question_type}
 {special_instruction}
-
-answer 填写最准确的答案，多选答案使用 # 分隔；analysis 填写简短解析。
+{image_instruction}
+{answer_rule} analysis 用纯文字填写简短解析，禁止 LaTeX、公式、反斜杠或特殊符号。
 """
+
+    answer_schema = build_answer_schema(original_type)
     messages = [
         {"role": "system", "content": "你是一个专业的做题助手。"},
         {"role": "user", "content": prompt},
@@ -152,6 +172,17 @@ answer 填写最准确的答案，多选答案使用 # 分隔；analysis 填写�
     if not model:
         raise ValueError("请设置 OPENAI_MODEL")
     api_format = os.getenv("OPENAI_API_FORMAT", "chat_completions").strip().lower()
+    if image_urls:
+        if api_format == "chat_completions":
+            messages[-1]["content"] = [
+                {"type": "text", "text": prompt},
+                *[{"type": "image_url", "image_url": {"url": u, "detail": "high"}} for u in image_urls],
+            ]
+        elif api_format == "responses":
+            messages[-1]["content"] = [
+                {"type": "input_text", "text": prompt},
+                *[{"type": "input_image", "image_url": u, "detail": "high"} for u in image_urls],
+            ]
     # OpenRouter 默认可能将请求路由到不支持部分参数的上游。
     provider_options = (
         {"extra_body": {"provider": {"require_parameters": True}}}
@@ -166,7 +197,7 @@ answer 填写最准确的答案，多选答案使用 # 分隔；analysis 填写�
                 "json_schema": {
                     "name": "question_answer",
                     "strict": True,
-                    "schema": ANSWER_SCHEMA,
+                    "schema": answer_schema,
                 },
             },
             **provider_options,
@@ -185,7 +216,7 @@ answer 填写最准确的答案，多选答案使用 # 分隔；analysis 填写�
                 "type": "json_schema",
                 "name": "question_answer",
                 "strict": True,
-                "schema": ANSWER_SCHEMA,
+                "schema": answer_schema,
             }},
             **provider_options,
         )
